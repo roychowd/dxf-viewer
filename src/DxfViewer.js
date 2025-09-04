@@ -1,10 +1,10 @@
 import * as three from "three"
-import {BatchingKey} from "./BatchingKey.js"
-import {DxfWorker} from "./DxfWorker.js"
-import {MaterialKey} from "./MaterialKey.js"
-import {ColorCode, DxfScene} from "./DxfScene.js"
-import {OrbitControls} from "./OrbitControls.js"
-import {RBTree} from "./RBTree.js"
+import { BatchingKey } from "./BatchingKey.js"
+import { DxfWorker } from "./DxfWorker.js"
+import { MaterialKey } from "./MaterialKey.js"
+import { ColorCode, DxfScene } from "./DxfScene.js"
+import { OrbitControls } from "./OrbitControls.js"
+import { RBTree } from "./RBTree.js"
 
 
 /** Level in "message" events. */
@@ -33,7 +33,34 @@ export class DxfViewer {
 
         this.clearColor = this.options.clearColor.getHex()
 
+        // Setup raycaster for object detection
+        this.raycaster = new three.Raycaster()
+        this.raycaster.params.Line.threshold = 0.1 // Increase line detection threshold
+        this.raycaster.params.Points.threshold = 0.1 // Increase point detection threshold
+        this.mouse = new three.Vector2()
+        this.hoveredObject = null
+
+        // Create hover indicator (diamond shape)
+        this.hoverIndicator = this._createDiamondIndicator()
+        this.hoverIndicator.visible = false
+
+
         this.scene = new three.Scene()
+
+        this.scene.add(this.hoverIndicator)
+
+        this.drawingMode = false
+        this.startPoint = null
+        this.tempLine = null
+        this.drawnLines = [] // Store all drawn lines
+
+        // Create line material for drawn lines
+        this.lineMaterial = new three.LineBasicMaterial({
+            color: 0x00ff00,
+            linewidth: 2
+        })
+
+
 
         try {
             this.renderer = new three.WebGLRenderer({
@@ -49,9 +76,6 @@ export class DxfViewer {
             return
         }
         const renderer = this.renderer
-        /* Prevent bounding spheres calculations which fails due to non-conventional geometry
-         * buffers layout. Also do not waste CPU on sorting which we do not need anyway.
-         */
         renderer.sortObjects = false
         renderer.setPixelRatio(window.devicePixelRatio)
 
@@ -91,6 +115,7 @@ export class DxfViewer {
 
         this.canvas.addEventListener("pointerdown", this._OnPointerEvent.bind(this))
         this.canvas.addEventListener("pointerup", this._OnPointerEvent.bind(this))
+        this.canvas.addEventListener("pointermove", this._OnPointerMove.bind(this))
 
         this.Render()
 
@@ -118,7 +143,7 @@ export class DxfViewer {
     /**
      * @returns {three.WebGLRenderer | null} Returns the created Three.js renderer.
      */
-    GetRenderer(){
+    GetRenderer() {
         return this.renderer;
     }
 
@@ -153,7 +178,7 @@ export class DxfViewer {
         if (this.controls) {
             this.controls.update()
         }
-        this._Emit("resized", {width, height})
+        this._Emit("resized", { width, height })
         this._Emit("viewChanged")
         this.Render()
     }
@@ -172,7 +197,7 @@ export class DxfViewer {
      * @param {?Function} workerFactory Factory for worker creation. The worker script should
      *  invoke DxfViewer.SetupWorker() function.
      */
-    async Load({url, fonts = null, progressCbk = null, workerFactory = null}) {
+    async Load({ url, fonts = null, progressCbk = null, workerFactory = null }) {
         if (url === null || url === undefined) {
             throw new Error("`url` parameter is not specified")
         }
@@ -182,7 +207,7 @@ export class DxfViewer {
         this.Clear()
 
         this.worker = new DxfWorker(workerFactory ? workerFactory() : null)
-        const {scene, dxf} = await this.worker.Load(url, fonts, this.options, progressCbk)
+        const { scene, dxf } = await this.worker.Load(url, fonts, this.options, progressCbk)
         await this.worker.Destroy()
         this.worker = null
         this.parsedDxf = dxf
@@ -228,14 +253,14 @@ export class DxfViewer {
 
         if (scene.bounds) {
             this.FitView(scene.bounds.minX - scene.origin.x, scene.bounds.maxX - scene.origin.x,
-                         scene.bounds.minY - scene.origin.y, scene.bounds.maxY - scene.origin.y)
+                scene.bounds.minY - scene.origin.y, scene.bounds.maxY - scene.origin.y)
         } else {
             this._Message("Empty document", MessageLevel.WARN)
         }
 
         if (this.hasMissingChars) {
             this._Message("Some characters cannot be properly displayed due to missing fonts",
-                          MessageLevel.WARN)
+                MessageLevel.WARN)
         }
 
         this._CreateControls()
@@ -286,6 +311,14 @@ export class DxfViewer {
             this.controls.dispose()
             this.controls = null
         }
+
+        // Clean up hover indicator
+        if (this.hoverIndicator) {
+            this.hoverIndicator.geometry.dispose()
+            this.hoverIndicator.material.dispose()
+            this.scene.remove(this.hoverIndicator)
+        }
+
         this.scene.clear()
         for (const layer of this.layers.values()) {
             layer.Dispose()
@@ -294,7 +327,13 @@ export class DxfViewer {
         this.blocks.clear()
         this.materials.each(e => e.material.dispose())
         this.materials.clear()
-        this.SetView({x: 0, y: 0}, 2)
+
+        // Recreate hover indicator for new scene
+        this.hoverIndicator = this._createDiamondIndicator()
+        this.hoverIndicator.visible = false
+        this.scene.add(this.hoverIndicator)
+
+        this.SetView({ x: 0, y: 0 }, 2)
         this._Emit("cleared")
         this.Render()
     }
@@ -307,6 +346,15 @@ export class DxfViewer {
         if (this.resizeObserver) {
             this.resizeObserver.disconnect()
         }
+
+        // Clean up hover indicator before clearing
+        if (this.hoverIndicator) {
+            this.hoverIndicator.geometry.dispose()
+            this.hoverIndicator.material.dispose()
+            this.scene.remove(this.hoverIndicator)
+            this.hoverIndicator = null
+        }
+
         this.Clear()
         this._Emit("destroyed")
         for (const m of this.simplePointMaterial) {
@@ -346,7 +394,7 @@ export class DxfViewer {
         const aspect = this.canvasWidth / this.canvasHeight
         let width = maxX - minX
         const height = maxY - minY
-        const center = {x: minX + width / 2, y: minY + height / 2}
+        const center = { x: minX + width / 2, y: minY + height / 2 }
         if (height * aspect > width) {
             width = height * aspect
         }
@@ -415,7 +463,7 @@ export class DxfViewer {
     _EnsureRenderer() {
         if (!this.HasRenderer()) {
             throw new Error("WebGL renderer not available. " +
-                            "Probable WebGL context loss, try refreshing the page.")
+                "Probable WebGL context loss, try refreshing the page.")
         }
     }
 
@@ -448,25 +496,230 @@ export class DxfViewer {
     }
 
     _Message(message, level = MessageLevel.INFO) {
-        this._Emit("message", {message, level})
+        this._Emit("message", { message, level })
     }
 
     _OnPointerEvent(e) {
         const canvasRect = e.target.getBoundingClientRect()
-        const canvasCoord = {x: e.clientX - canvasRect.left, y: e.clientY - canvasRect.top}
+        const canvasCoord = { x: e.clientX - canvasRect.left, y: e.clientY - canvasRect.top }
+        const sceneCoord = this._CanvasToSceneCoord(canvasCoord.x, canvasCoord.y)
+
+        // Emit the original event
         this._Emit(e.type, {
             domEvent: e,
             canvasCoord,
-            position: this._CanvasToSceneCoord(canvasCoord.x, canvasCoord.y)
+            position: sceneCoord
         })
+
+        // Handle line drawing on click
+        if (e.type === "pointerdown") {
+            this._HandleDrawingClick(sceneCoord)
+        }
+    }
+
+    _HandleDrawingClick(sceneCoord) {
+        if (!this.drawingMode) {
+            // Start drawing - use current hover position if available, otherwise use click position
+            const startPos = this.hoverIndicator.visible ?
+                new three.Vector3(
+                    this.hoverIndicator.position.x,
+                    this.hoverIndicator.position.y,
+                    0.002
+                ) :
+                new three.Vector3(sceneCoord.x, sceneCoord.y, 0.002)
+
+            this.startPoint = startPos
+            this.drawingMode = true
+
+            // Create temporary line
+            const geometry = new three.BufferGeometry()
+            geometry.setAttribute('position', new three.BufferAttribute(new Float32Array(6), 3))
+            this.tempLine = new three.Line(geometry, this.lineMaterial)
+            this.tempLine.visible = false
+            this.scene.add(this.tempLine)
+
+            console.log("Started drawing from point:", startPos)
+        } else {
+            // Finish drawing
+            const endPos = this.hoverIndicator.visible ?
+                new three.Vector3(
+                    this.hoverIndicator.position.x,
+                    this.hoverIndicator.position.y,
+                    0.002
+                ) :
+                new three.Vector3(sceneCoord.x, sceneCoord.y, 0.002)
+
+            this._CreateFinalLine(this.startPoint, endPos)
+            this._CleanUpDrawing()
+
+            console.log("Finished drawing to point:", endPos)
+        }
+    }
+
+    _UpdateTempLine(currentPos) {
+        if (!this.drawingMode || !this.tempLine || !this.startPoint) return
+
+        if (!this.tempLine.visible) {
+            this.tempLine.visible = true
+        }
+
+        const positions = this.tempLine.geometry.attributes.position.array
+        positions[0] = this.startPoint.x
+        positions[1] = this.startPoint.y
+        positions[2] = this.startPoint.z
+
+        positions[3] = currentPos.x
+        positions[4] = currentPos.y
+        positions[5] = currentPos.z
+
+        this.tempLine.geometry.attributes.position.needsUpdate = true
+    }
+
+    _CreateFinalLine(start, end) {
+        const geometry = new three.BufferGeometry()
+        const positions = new Float32Array([
+            start.x, start.y, start.z,
+            end.x, end.y, end.z
+        ])
+        geometry.setAttribute('position', new three.BufferAttribute(positions, 3))
+
+        const line = new three.Line(geometry, this.lineMaterial)
+        line._isDrawnLine = true // Mark as user-drawn line
+
+        this.scene.add(line)
+        this.drawnLines.push(line)
+
+        this._Emit("lineDrawn", { start, end })
+    }
+
+    _CleanUpDrawing() {
+        if (this.tempLine) {
+            this.scene.remove(this.tempLine)
+            this.tempLine.geometry.dispose()
+            this.tempLine = null
+        }
+
+        this.drawingMode = false
+        this.startPoint = null
+    }
+
+    // Add a method to clear all drawn lines
+    ClearDrawnLines() {
+        for (const line of this.drawnLines) {
+            this.scene.remove(line)
+            line.geometry.dispose()
+        }
+        this.drawnLines = []
+        this.Render()
+    }
+
+
+    _OnPointerMove(e) {
+        if (!this.scene || !this.camera) return;
+
+        const canvasRect = e.target.getBoundingClientRect()
+
+        // Calculate normalized device coordinates (-1 to +1)
+        this.mouse.x = ((e.clientX - canvasRect.left) / this.canvasWidth) * 2 - 1
+        this.mouse.y = -((e.clientY - canvasRect.top) / this.canvasHeight) * 2 + 1
+
+
+        // Update the picking ray with the camera and mouse position
+        this.raycaster.setFromCamera(this.mouse, this.camera)
+
+        try {
+            // Get all visible objects in the scene
+
+            // Only test lines/polylines
+            const objects = this.scene.children.filter(
+                (obj) => obj.visible && obj.geometry && this._isLineLike(obj)
+            );
+            // Calculate objects intersecting the picking ray
+            const intersects = this.raycaster.intersectObjects(objects, false);
+
+            if (intersects.length > 0) {
+                const intersection = intersects[0];
+                const object = intersection.object;
+
+                // Safety: ensure it's still a line object
+                if (this._isLineLike(object) && intersection.point) {
+                    this.hoverIndicator.position.copy(intersection.point);
+                    // Lift slightly so it never z-fights with the line
+                    this.hoverIndicator.position.z = 0.001;
+
+                    const base = 20; // your original size
+                    const scale = base / this.camera.zoom;
+
+                    // clamp between reasonable values
+                    const min = 0.01; // don’t shrink smaller than this
+                    const max = 20; // don’t grow bigger than this
+                    const clamped = Math.min(Math.max(scale, min), max);
+
+                    this.hoverIndicator.scale.set(clamped, clamped, clamped);
+
+                    this.hoverIndicator.visible = true;
+
+
+
+                    if (this.hoveredObject !== object) {
+                        this.hoveredObject = object;
+                        this._LogObjectInfo(object);
+                    }
+                } else {
+                    this.hoveredObject = null;
+                    this.hoverIndicator.visible = false;
+                }
+            } else {
+                if (this.hoveredObject) this.hoveredObject = null;
+                this.hoverIndicator.visible = false;
+            }
+
+            if (this.drawingMode) {
+                const intersects = this.raycaster.intersectObjects(this.scene.children, false)
+                if (intersects.length > 0) {
+                    const currentPos = intersects[0].point.clone()
+                    currentPos.z = 0.002 // Slightly above the surface
+                    this._UpdateTempLine(currentPos)
+                }
+            }
+            this.Render();
+        } catch (error) {
+            console.warn("Raycasting error:", error)
+        }
+    }
+
+    _LogObjectInfo(object) {
+        let entityType = "Unknown"
+
+        // Determine entity type based on object properties
+        if (object instanceof three.LineSegments) {
+            entityType = "LINE/POLYLINE"
+        } else if (object instanceof three.Points) {
+            entityType = "POINT"
+        } else if (object instanceof three.Mesh) {
+            // For circles, arcs, and hatches (they use triangulated meshes)
+            if (object.geometry.type === "CircleGeometry") {
+                entityType = "CIRCLE"
+            } else if (object.geometry.type === "RingGeometry") {
+                entityType = "ARC"
+            } else {
+                entityType = "HATCH/FILL"
+            }
+        }
+
+        // Get layer information if available
+        const layer = object._dxfViewerLayer
+        const layerName = layer ? layer.name : "default"
+
+        console.log(`Hovering over ${entityType} on layer: ${layerName}`)
     }
 
     /** @return {{x,y}} Scene coordinate corresponding to the specified canvas pixel coordinates. */
     _CanvasToSceneCoord(x, y) {
         const v = new three.Vector3(x * 2 / this.canvasWidth - 1,
-                                    -y * 2 / this.canvasHeight + 1,
-                                    1).unproject(this.camera)
-        return {x: v.x, y: v.y}
+            -y * 2 / this.canvasHeight + 1,
+            1).unproject(this.camera)
+        return { x: v.x, y: v.y }
     }
 
     _OnResize(entry) {
@@ -491,7 +744,7 @@ export class DxfViewer {
 
     _GetSimpleColorMaterial(color, instanceType = InstanceType.NONE) {
         const key = new MaterialKey(instanceType, null, color, 0)
-        let entry = this.materials.find({key})
+        let entry = this.materials.find({ key })
         if (entry !== null) {
             return entry.material
         }
@@ -533,17 +786,47 @@ export class DxfViewer {
 
     _GetSimplePointMaterial(color, instanceType = InstanceType.NONE) {
         const key = new MaterialKey(instanceType, BatchingKey.GeometryType.POINTS, color, 0)
-        let entry = this.materials.find({key})
+        let entry = this.materials.find({ key })
         if (entry !== null) {
             return entry.material
         }
         entry = {
             key,
             material: this._CreateSimplePointMaterialInstance(color, this.options.pointSize,
-                                                              instanceType)
+                instanceType)
         }
         this.materials.insert(entry)
         return entry.material
+    }
+
+    _createDiamondIndicator() {
+        const size = 16; // pixels on screen
+        const canvas = document.createElement("canvas");
+        canvas.width = 64;
+        canvas.height = 64;
+        const ctx = canvas.getContext("2d");
+
+        ctx.fillStyle = "red";
+        ctx.globalAlpha = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(32, 0);
+        ctx.lineTo(64, 32);
+        ctx.lineTo(32, 64);
+        ctx.lineTo(0, 32);
+        ctx.closePath();
+        ctx.fill();
+
+        const texture = new three.CanvasTexture(canvas);
+        const material = new three.SpriteMaterial({
+            map: texture,
+            transparent: true,
+            depthTest: false,
+        });
+
+        const sprite = new three.Sprite(material);
+        sprite.scale.set(size, size, 1); // screen-space size in pixels
+        sprite.renderOrder = 999;
+        return sprite;
     }
 
     _CreateSimplePointMaterial(instanceType = InstanceType.NONE) {
@@ -564,6 +847,11 @@ export class DxfViewer {
             glslVersion: three.GLSL3
         })
     }
+
+    _isLineLike(obj) {
+        return obj instanceof three.Line || obj instanceof three.LineSegments;
+    }
+
 
     /** @param color {number} Color RGB numeric value.
      * @param size {number} Rasterized point size in pixels.
@@ -756,8 +1044,8 @@ class Batch {
         if (batch.hasOwnProperty("verticesOffset")) {
             const verticesArray =
                 new Float32Array(scene.vertices,
-                                 batch.verticesOffset * Float32Array.BYTES_PER_ELEMENT,
-                                 batch.verticesSize)
+                    batch.verticesOffset * Float32Array.BYTES_PER_ELEMENT,
+                    batch.verticesSize)
             if (this.key.geometryType !== BatchingKey.GeometryType.POINT_INSTANCE ||
                 scene.pointShapeHasDot) {
                 this.vertices = new three.BufferAttribute(verticesArray, 2)
@@ -773,12 +1061,12 @@ class Batch {
 
                 const verticesArray =
                     new Float32Array(scene.vertices,
-                                     rawChunk.verticesOffset * Float32Array.BYTES_PER_ELEMENT,
-                                     rawChunk.verticesSize)
+                        rawChunk.verticesOffset * Float32Array.BYTES_PER_ELEMENT,
+                        rawChunk.verticesSize)
                 const indicesArray =
                     new Uint16Array(scene.indices,
-                                    rawChunk.indicesOffset * Uint16Array.BYTES_PER_ELEMENT,
-                                    rawChunk.indicesSize)
+                        rawChunk.indicesOffset * Uint16Array.BYTES_PER_ELEMENT,
+                        rawChunk.indicesSize)
                 this.chunks.push({
                     vertices: new three.BufferAttribute(verticesArray, 2),
                     indices: new three.BufferAttribute(indicesArray, 1)
@@ -789,8 +1077,8 @@ class Batch {
         if (batch.hasOwnProperty("transformsOffset")) {
             const transformsArray =
                 new Float32Array(scene.transforms,
-                                 batch.transformsOffset * Float32Array.BYTES_PER_ELEMENT,
-                                 batch.transformsSize)
+                    batch.transformsOffset * Float32Array.BYTES_PER_ELEMENT,
+                    batch.transformsSize)
             /* Each transform is 3x2 matrix which is split into two 3D vectors which will occupy two
              * attribute slots.
              */
@@ -804,12 +1092,12 @@ class Batch {
 
     GetInstanceType() {
         switch (this.key.geometryType) {
-        case BatchingKey.GeometryType.BLOCK_INSTANCE:
-            return InstanceType.FULL
-        case BatchingKey.GeometryType.POINT_INSTANCE:
-            return InstanceType.POINT
-        default:
-            return InstanceType.NONE
+            case BatchingKey.GeometryType.BLOCK_INSTANCE:
+                return InstanceType.FULL
+            case BatchingKey.GeometryType.POINT_INSTANCE:
+                return InstanceType.POINT
+            default:
+                return InstanceType.NONE
         }
     }
 
@@ -839,39 +1127,49 @@ class Batch {
         //XXX line type
         const materialFactory =
             this.key.geometryType === BatchingKey.GeometryType.POINTS ||
-            this.key.geometryType === BatchingKey.GeometryType.POINT_INSTANCE ?
+                this.key.geometryType === BatchingKey.GeometryType.POINT_INSTANCE ?
                 this.viewer._GetSimplePointMaterial : this.viewer._GetSimpleColorMaterial
 
         const material = materialFactory.call(this.viewer, this.viewer._TransformColor(color),
-                                              instanceBatch?.GetInstanceType() ?? InstanceType.NONE)
+            instanceBatch?.GetInstanceType() ?? InstanceType.NONE)
 
         let objConstructor
         switch (this.key.geometryType) {
-        case BatchingKey.GeometryType.POINTS:
-        /* This method also called for creating dots for shaped point instances. */
-        case BatchingKey.GeometryType.POINT_INSTANCE:
-            objConstructor = three.Points
-            break
-        case BatchingKey.GeometryType.LINES:
-        case BatchingKey.GeometryType.INDEXED_LINES:
-            objConstructor = three.LineSegments
-            break
-        case BatchingKey.GeometryType.TRIANGLES:
-        case BatchingKey.GeometryType.INDEXED_TRIANGLES:
-            objConstructor = three.Mesh
-            break
-        default:
-            throw new Error("Unexpected geometry type:" + this.key.geometryType)
+            case BatchingKey.GeometryType.POINTS:
+            /* This method also called for creating dots for shaped point instances. */
+            case BatchingKey.GeometryType.POINT_INSTANCE:
+                objConstructor = three.Points
+                break
+            case BatchingKey.GeometryType.LINES:
+            case BatchingKey.GeometryType.INDEXED_LINES:
+                objConstructor = three.LineSegments
+                break
+            case BatchingKey.GeometryType.TRIANGLES:
+            case BatchingKey.GeometryType.INDEXED_TRIANGLES:
+                objConstructor = three.Mesh
+                break
+            default:
+                throw new Error("Unexpected geometry type:" + this.key.geometryType)
         }
 
         function CreateObject(vertices, indices) {
             const geometry = instanceBatch ?
                 new three.InstancedBufferGeometry() : new three.BufferGeometry()
-            geometry.setAttribute("position", vertices)
+
+            // Create proper position attribute for 3D space
+            const positions = new Float32Array(vertices.count * 3)
+            for (let i = 0; i < vertices.count; i++) {
+                positions[i * 3] = vertices.array[i * 2]     // x
+                positions[i * 3 + 1] = vertices.array[i * 2 + 1] // y
+                positions[i * 3 + 2] = 0                     // z
+            }
+            geometry.setAttribute("position", new three.BufferAttribute(positions, 3))
+
             instanceBatch?._SetInstanceTransformAttribute(geometry)
             if (indices) {
                 geometry.setIndex(indices)
             }
+            geometry.computeBoundingSphere()
             const obj = new objConstructor(geometry, material)
             obj.frustumCulled = false
             obj.matrixAutoUpdate = false
@@ -1004,7 +1302,7 @@ function ContrastRatio(c1, c2) {
     return (Luminance(c1) + 0.05) / (Luminance(c2) + 0.05)
 }
 
-function HlsToRgb({h, l, s}) {
+function HlsToRgb({ h, l, s }) {
     let r, g, b
     if (s === 0) {
         /* Achromatic */
@@ -1017,28 +1315,28 @@ function HlsToRgb({h, l, s}) {
             if (t > 1) {
                 t -= 1
             }
-            if (t < 1/6) {
+            if (t < 1 / 6) {
                 return p + (q - p) * 6 * t
             }
-            if (t < 1/2) {
+            if (t < 1 / 2) {
                 return q
             }
-            if (t < 2/3) {
-                return p + (q - p) * (2/3 - t) * 6
+            if (t < 2 / 3) {
+                return p + (q - p) * (2 / 3 - t) * 6
             }
             return p
         }
 
         const q = l < 0.5 ? l * (1 + s) : l + s - l * s
         const p = 2 * l - q
-        r = hue2rgb(p, q, h + 1/3)
+        r = hue2rgb(p, q, h + 1 / 3)
         g = hue2rgb(p, q, h)
-        b = hue2rgb(p, q, h - 1/3)
+        b = hue2rgb(p, q, h - 1 / 3)
     }
 
     return (Math.min(Math.floor(SRgbColor(r) * 256), 255) << 16) |
-           (Math.min(Math.floor(SRgbColor(g) * 256), 255) << 8) |
-            Math.min(Math.floor(SRgbColor(b) * 256), 255)
+        (Math.min(Math.floor(SRgbColor(g) * 256), 255) << 8) |
+        Math.min(Math.floor(SRgbColor(b) * 256), 255)
 }
 
 function RgbToHls(color) {
@@ -1058,20 +1356,20 @@ function RgbToHls(color) {
         const d = max - min
         s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
         switch (max) {
-        case r:
-            h = (g - b) / d + (g < b ? 6 : 0)
-            break;
-        case g:
-            h = (b - r) / d + 2
-            break
-        case b:
-            h = (r - g) / d + 4
-            break
+            case r:
+                h = (g - b) / d + (g < b ? 6 : 0)
+                break;
+            case g:
+                h = (b - r) / d + 2
+                break
+            case b:
+                h = (r - g) / d + 4
+                break
         }
         h /= 6
     }
 
-    return {h, l, s}
+    return { h, l, s }
 }
 
 function Lighten(color, factor) {
